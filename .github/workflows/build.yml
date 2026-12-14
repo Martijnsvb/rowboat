@@ -3,7 +3,8 @@
 # - Push to main: builds the package and keeps it with the run (Actions tab >
 #   the run > Artifacts), as version <Version from control>-<run number>, e.g. 0.0.1-7.
 # - Push a version tag: builds the package with the tag as its version and
-#   publishes a GitHub release with it. Tag v0.2.0 gives version 0.2.0:
+#   publishes a GitHub release with it, listing the commits since the previous
+#   version tag. Tag v0.2.0 gives version 0.2.0:
 #       git tag v0.2.0
 #       git push origin v0.2.0
 # - Build without pushing: Actions tab > Build > Run workflow.
@@ -39,7 +40,9 @@ jobs:
     steps:
       # This repository uses SHA-256 commit IDs, which actions/checkout can't
       # fetch (it always creates a SHA-1 repository). This does the same job by hand:
-      # fetch just the commit that triggered the run, signed in with the run's token.
+      # fetch the commit that triggered the run, signed in with the run's token.
+      # Branch builds need only that commit; tag builds also get the history and
+      # the other tags, to list the commits since the last release.
       - name: Check out
         env:
           TOKEN: ${{ github.token }}
@@ -48,8 +51,13 @@ jobs:
           echo "::add-mask::$auth"
           git init --quiet --object-format=sha256 .
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          git -c http.extraheader="AUTHORIZATION: basic $auth" \
-            fetch --quiet --no-tags --depth=1 origin "$GITHUB_SHA"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            git -c http.extraheader="AUTHORIZATION: basic $auth" \
+              fetch --quiet --no-tags origin "$GITHUB_SHA" '+refs/tags/*:refs/tags/*'
+          else
+            git -c http.extraheader="AUTHORIZATION: basic $auth" \
+              fetch --quiet --no-tags --depth=1 origin "$GITHUB_SHA"
+          fi
           git checkout --quiet --detach FETCH_HEAD
           git log -1 --format='Checked out %H (%s)'
 
@@ -180,6 +188,27 @@ jobs:
           path: packages/*.deb
           if-no-files-found: error
 
+      # The release notes: every commit since the previous version tag (all
+      # commits for the first release), then how to install.
+      - name: Write the release notes
+        if: github.ref_type == 'tag'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)"
+          {
+            if [ -n "$previous" ]; then
+              echo "## Changes since $previous"
+              range="$previous..HEAD"
+            else
+              echo "## Changes"
+              range="HEAD"
+            fi
+            echo
+            git log --no-merges --format='- %s (%h)' "$range"
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Publish a release
         if: github.ref_type == 'tag'
         env:
@@ -190,5 +219,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" packages/*.deb \
             --verify-tag \
             --title "Rowboat $VERSION" \
-            --notes "Built from ${GITHUB_SHA::7}. Install on a jailbroken Apple TV 3 with beigelist:
-          \`dpkg -i org.rowboat.appliance_${VERSION}_iphoneos-arm.deb && killall -9 AppleTV\`"
+            --notes-file release-notes.md
