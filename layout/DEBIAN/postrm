@@ -1,0 +1,7 @@
+#!/bin/sh
+APP=/Applications/AppleTV.app
+ID=com.apple.frontrow.appliance.rowboat
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    rm -f "$APP/$ID@1080.png" "$APP/$ID@720p.png"
+fi
+exit 0

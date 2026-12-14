@@ -1,0 +1,9 @@
+Package: org.rowboat.appliance
+Name: Rowboat
+Version: 0.0.1
+Architecture: iphoneos-arm
+Depends: beigelist
+Description: Native Jellyfin client for the Apple TV 3.
+Maintainer: Martijnsvb
+Author: Martijnsvb
+Section: Appliances

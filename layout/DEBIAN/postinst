@@ -1,0 +1,8 @@
+#!/bin/sh
+# The 8.4.x home screen looks up top-row icons by appliance identifier inside AppleTV.app.
+APP=/Applications/AppleTV.app
+BUNDLE="$APP/Appliances/Rowboat.frappliance"
+ID=com.apple.frontrow.appliance.rowboat
+cp -f "$BUNDLE/TopRowIcon@1080.png" "$APP/$ID@1080.png" 2>/dev/null
+cp -f "$BUNDLE/TopRowIcon.png" "$APP/$ID@720p.png" 2>/dev/null
+exit 0
