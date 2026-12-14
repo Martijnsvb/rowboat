@@ -1,0 +1,180 @@
+# Builds the Rowboat .deb (a release build, without the debug helpers).
+#
+# - Push to main: builds the package and keeps it with the run (Actions tab >
+#   the run > Artifacts), as version <Version from control>-<run number>, e.g. 0.0.1-7.
+# - Push a version tag: builds the package with the tag as its version and
+#   publishes a GitHub release with it. Tag v0.2.0 gives version 0.2.0:
+#       git tag v0.2.0
+#       git push origin v0.2.0
+# - Build without pushing: Actions tab > Build > Run workflow.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+# Needed to create releases with the built-in token.
+permissions:
+  contents: write
+
+# A newer push to the same branch or tag waits for the running build.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  THEOS: /home/runner/theos
+  # The toolchain and SDKs the build uses. Theos, the toolchain and the patched
+  # SDKs are cached between runs; any edit to this file starts a fresh copy.
+  TOOLCHAIN_URL: https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz
+  SDK: iPhoneOS10.3.sdk      # newest SDK with armv7; the app targets iOS 8.0
+  OLD_SDK: iPhoneOS9.3.sdk   # only the source of armv7-only symbols (see "Patch the SDK")
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fakeroot perl zstd xz-utils libtinfo6
+
+      - name: Restore Theos from cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.THEOS }}
+          key: theos-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
+
+      - name: Install Theos, toolchain and SDKs
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --quiet --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain"
+          curl -fsSL "$TOOLCHAIN_URL" | tar -xJ -C "$THEOS/toolchain"
+          tmp="$(mktemp -d)"
+          git clone --quiet --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$tmp/sdks"
+          git -C "$tmp/sdks" sparse-checkout set "$SDK" "$OLD_SDK"
+          mkdir -p "$THEOS/sdks"
+          mv "$tmp/sdks/$SDK" "$tmp/sdks/$OLD_SDK" "$THEOS/sdks/"
+          rm -rf "$tmp"
+          "$THEOS/toolchain/linux/iphone/bin/clang" --version | head -1
+
+      # The 10.3 SDK's library stubs leave out symbols that exist only on 32-bit
+      # ARM (objc_msgSend_stret, the SjLj unwinder, helpers such as __divsi3), so
+      # armv7 links fail. The 9.3 stubs still list them, but are in an older
+      # format the linker can't read. This copies the missing armv7 symbols from
+      # each 9.3 stub into the matching 10.3 stub. Safe to run twice.
+      - name: Patch the SDK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          python3 - "$THEOS/sdks/$OLD_SDK" "$THEOS/sdks/$SDK" <<'PY'
+          import os, re, sys
+
+          MARKER = "# rowboat: armv7 exports restored from 9.3"
+          KEYS = ("symbols", "objc-classes", "objc-ivars", "weak-def-symbols", "thread-local-symbols")
+
+          def sections(text):
+              for part in re.split(r"^\s*-\s+archs:\s*", text, flags=re.M)[1:]:
+                  m = re.match(r"\[([^\]]*)\]", part)
+                  if not m:
+                      continue
+                  lists = {}
+                  for key in KEYS:
+                      km = re.search(r"^\s*%s:\s*\[([^\]]*)\]" % re.escape(key), part, flags=re.M)
+                      if km:
+                          lists[key] = [s.strip() for s in km.group(1).replace("\n", " ").split(",") if s.strip()]
+                  yield [a.strip() for a in m.group(1).split(",")], lists
+
+          def armv7_exports(text):
+              out = {key: set() for key in KEYS}
+              text = text.split("exports:", 1)[1] if "exports:" in text else ""
+              text = re.split(r"^undefineds:", text, flags=re.M)[0]
+              for archs, lists in sections(text):
+                  if "armv7" in archs:
+                      for key, names in lists.items():
+                          out[key].update(names)
+              return out
+
+          def patch(old_path, new_path):
+              new = open(new_path, encoding="utf-8").read()
+              if MARKER in new or "exports:" not in new:
+                  return 0
+              old = open(old_path, encoding="utf-8").read()
+              have = {n for _, lists in sections(new) for names in lists.values() for n in names}
+              missing = {k: sorted(v - have) for k, v in armv7_exports(old).items()}
+              missing = {k: v for k, v in missing.items() if v}
+              if not missing:
+                  return 0
+              block = "\n".join(["  - archs:                [ armv7, armv7s ]"] +
+                                ["    %s: [ %s ]" % (k.ljust(19), ", ".join(v)) for k, v in missing.items()])
+              new = re.sub(r"^exports:\s*$", "exports:\n" + block, new, count=1, flags=re.M)
+              if new.startswith("--- !tapi-tbd-v2"):
+                  new = new.replace("--- !tapi-tbd-v2", "--- !tapi-tbd-v2\n" + MARKER, 1)
+              else:
+                  new = MARKER + "\n" + new
+              open(new_path, "w", encoding="utf-8").write(new)
+              return sum(len(v) for v in missing.values())
+
+          old_sdk, new_sdk = sys.argv[1], sys.argv[2]
+          total = 0
+          for root, _, files in os.walk(os.path.join(new_sdk, "usr/lib")):
+              for name in files:
+                  if name.endswith(".tbd"):
+                      new_path = os.path.join(root, name)
+                      old_path = os.path.join(old_sdk, os.path.relpath(new_path, new_sdk))
+                      if os.path.exists(old_path):
+                          total += patch(old_path, new_path)
+          print("restored %d armv7 exports" % total)
+          if total == 0:
+              sys.exit("no exports restored: the SDK layout may have changed")
+          PY
+
+      - name: Work out the version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            # dpkg versions start with a digit and use only these characters.
+            if ! printf '%s' "$version" | grep -Eq '^[0-9][A-Za-z0-9.+~-]*$'; then
+              echo "::error::Tag $GITHUB_REF_NAME is not a version tag like v1.2.3"
+              exit 1
+            fi
+          else
+            base="$(sed -n 's/^Version:[[:space:]]*//p' control | tr -d '\r')"
+            version="$base-$GITHUB_RUN_NUMBER"
+          fi
+          echo "Version: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build the package
+        run: |
+          # Git on Windows doesn't record the executable bit; dpkg-deb requires it.
+          chmod 0755 layout/DEBIAN/postinst layout/DEBIAN/postrm
+          make package FINALPACKAGE=1 PACKAGE_VERSION="${{ steps.version.outputs.version }}"
+          ls -l packages/
+
+      - name: Upload the package to this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: rowboat-${{ steps.version.outputs.version }}
+          path: packages/*.deb
+          if-no-files-found: error
+
+      - name: Publish a release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" packages/*.deb \
+            --verify-tag \
+            --title "Rowboat $VERSION" \
+            --notes "Built from ${GITHUB_SHA::7}. Install on a jailbroken Apple TV 3 with beigelist:
+          \`dpkg -i org.rowboat.appliance_${VERSION}_iphoneos-arm.deb && killall -9 AppleTV\`"
