@@ -37,8 +37,21 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
+      # This repository uses SHA-256 commit IDs, which actions/checkout can't
+      # fetch (it always creates a SHA-1 repository). This does the same job by hand:
+      # fetch just the commit that triggered the run, signed in with the run's token.
       - name: Check out
-        uses: actions/checkout@v4
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git init --quiet --object-format=sha256 .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch --quiet --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          git log -1 --format='Checked out %H (%s)'
 
       - name: Install packages
         run: |
@@ -171,6 +184,7 @@ jobs:
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}   # so gh doesn't need to read the SHA-256 checkout
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           gh release create "$GITHUB_REF_NAME" packages/*.deb \
